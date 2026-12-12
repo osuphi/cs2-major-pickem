@@ -33,15 +33,28 @@ def mixture_weights(probs, labels, anchor):
 
 
 class Lineups:
-    def __init__(self, path):
+    def __init__(self, path, aliases=None):
+        aliases = aliases or {}
+        mapping = {team_key(k): team_key(v) for k, v in aliases.items()}
+        if len(mapping) != len(aliases) or any(not k or not v for k, v in mapping.items()):
+            raise ValueError("Ranking aliases require unique non-empty names")
         self.published, self.asof, self.tables = [], [], []
         for entry in (json.loads(path.read_text(encoding="utf-8-sig")) if path else []):
+            names = {}
+            for name, *_ in entry["teams"]:
+                raw = team_key(name)
+                key = mapping.get(raw, raw)
+                if names.setdefault(key, raw) != raw:
+                    raise ValueError(f"Ranking alias collision on {entry['published']}: {names[key]} and {raw}")
             counts = Counter(team_key(row[0]) for row in entry["teams"])
             self.published.append(date.fromisoformat(entry["published"]))
             self.asof.append(date.fromisoformat(entry["as_of"]))
+            if self.asof[-1] > self.published[-1]:
+                raise ValueError("Ranking snapshot cannot be newer than its publication date")
             self.tables.append(
                 {
-                    team_key(name): (np.log(rank), points / 400, frozenset(p.casefold().strip() for p in players))
+                    mapping.get(team_key(name), team_key(name)):
+                        (np.log(rank), points / 400, frozenset(p.casefold().strip() for p in players))
                     for name, rank, points, players in entry["teams"]
                     if counts[team_key(name)] == 1
                 }

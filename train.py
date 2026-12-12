@@ -8,29 +8,12 @@ from pathlib import Path
 
 import numpy as np
 
+from dynamic_strength import anchor_groups, dynamic_forecast
 from lineup_net import Lineups, build, train
-from temporal_features import CURRENT_MAPS, Series, map_key, team_key
+from player_stats import elite_forecast, read_stats
+from roster_strength import roster_forecast
+from temporal_features import CURRENT_MAPS, Series, map_key, read_series, team_key
 from window_elo import window_forecasts
-
-
-def read_series(path):
-    matches = []
-    seen = set()
-    with path.open(encoding="utf-8-sig") as source:
-        for line in source:
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            first, second = (team_key(row[k]) for k in ("first", "second"))
-            maps = tuple((map_key(m), w) for m, w in row.get("maps", []))
-            if (not first or not second or first == second or row["id"] in seen or
-                    row["best_of"] not in (1, 3, 5) or row["won"] not in (0, 1) or
-                    any(w not in (0, 1) for _, w in maps)):
-                raise ValueError(f"Invalid historical series {row['id']}")
-            seen.add(row["id"])
-            matches.append(Series("history:" + str(row["id"]), date.fromisoformat(row["date"]), "",
-                                  first, second, row["best_of"], row["won"], maps))
-    return sorted(matches, key=lambda s: (s.day, s.key))
 
 
 def forecast(args):
@@ -45,15 +28,42 @@ def forecast(args):
     formats = (3,) if all_bo3 else (1, 3)
     queries = {(a, b, fmt): Series(f"query:{i}:{fmt}", day, "", team_key(a), team_key(b), fmt, 0, ())
                for i, (a, b) in enumerate(combinations(sorted(teams), 2)) for fmt in formats}
-    book = Lineups(args.lineups)
+    book = Lineups(args.lineups, stage.get("ranking_aliases"))
     pool = tuple(map_key(m) for m in stage.get("map_pool", CURRENT_MAPS))
     if not pool or len(set(pool)) != len(pool):
         raise ValueError("Supply a non-empty map pool with distinct names")
-    data = build(read_series(args.history), queries, book,
+    history = read_series(args.history)
+    strength = getattr(args, "strength", "standard")
+    stats = getattr(args, "player_stats", None)
+    if (strength in ("elite", "player", "increment")) != bool(stats):
+        raise ValueError("Use --player-stats only with elite, player or increment and supply it for those modes")
+    boxes = read_stats(stats, history) if stats else None
+    data = build(history, queries, book,
                  read_series(args.confirmed) if args.confirmed else [], stage.get("rosters", []), pool)
-    predictions, _ = train(data, day, args.train_from)
-    weights = {"prior_vrs": .5, "baseline": .25, "adaptive_net": .25}
-    odds = {name: dict(zip(queries, predictions[name][~data["observed"]], strict=True)) for name in weights}
+    cutoff = date.fromisoformat(stage.get("training_cutoff", stage["date"]))
+    if cutoff > day:
+        raise ValueError("Training cutoff must be on or before the stage date")
+    if args.window_elo and strength != "standard":
+        raise ValueError("Window Elo can only be used with standard strength")
+    weights, odds = {}, {}
+    if strength != "dynamic":
+        predictions, _ = train(data, cutoff, args.train_from)
+        weights = {"prior_vrs": .5, "baseline": .25, "adaptive_net": .25}
+        odds = {name: dict(zip(queries, predictions[name][~data["observed"]], strict=True)) for name in weights}
+    if strength in ("dynamic", "blend", "anchored", "elite", "player", "increment"):
+        overrides = {team_key(row["team"]): frozenset(team_key(p) for p in row["players"])
+                     for row in stage.get("rosters", [])}
+    if strength in ("dynamic", "blend", "anchored"):
+        odds["dynamic"] = dynamic_forecast(data["history"], queries, book, data["confirmed_history"],
+                                           overrides, cutoff, args.train_from)
+        if strength == "anchored":
+            standard = {k: sum(w * odds[name][k] for name, w in weights.items()) for k in queries}
+            qualified = [team_key(t) for t in stage.get("qualifiers", [])]
+            odds = {"anchored": anchor_groups(queries, odds["dynamic"], standard, qualified)}
+            weights = {"anchored": 1.}
+        else:
+            weights = {name: weight * .5 for name, weight in weights.items()}
+            weights["dynamic"] = .5 if strength == "blend" else 1.
     if args.window_elo:
         extra, _ = window_forecasts(data, book, odds["prior_vrs"], args.window_elo)
         odds = {"window_elo_vrs_blend": extra["window_elo_vrs_blend"]}
@@ -69,8 +79,16 @@ def forecast(args):
                     matrix[i, j], matrix[j, i] = p, 1 - p
             model[f"bo{fmt}"] = matrix.tolist()
         models.append(model)
-    return {"seeds": teams, "all_bo3": all_bo3, "models": models,
-            "cards": stage.get("cards", {}), "completed": stage.get("completed", [])}
+    result = {"date": day.isoformat(), "training_cutoff": cutoff.isoformat(), "map_pool": pool,
+              "seeds": teams, "all_bo3": all_bo3, "models": models,
+              "cards": stage.get("cards", {}), "completed": stage.get("completed", [])}
+    if boxes is not None:
+        return elite_forecast(result, history, boxes, book, data["confirmed_history"], overrides,
+                              args.train_from, mode=strength)
+    if strength in ("roster", "club"):
+        return roster_forecast(result, data["history"], book, data["confirmed_history"],
+                               stage.get("rosters", []), args.train_from, players=strength == "roster")
+    return result
 
 
 if __name__ == "__main__":
@@ -80,6 +98,10 @@ if __name__ == "__main__":
     cli.add_argument("--lineups", type=Path, help="Dated ranking and five-player snapshots")
     cli.add_argument("--confirmed", type=Path, help="Confirmed earlier-stage series, JSONL")
     cli.add_argument("--train-from", type=date.fromisoformat, default=date.min)
+    cli.add_argument("--player-stats", type=Path, help="High-level series with complete per-map player data")
+    cli.add_argument("--strength", choices=("standard", "dynamic", "blend", "anchored", "roster", "club",
+                                           "elite", "player", "increment"),
+                     default="standard", help="Select a pre-stage strength estimator")
     cli.add_argument("--window-elo", choices=("opening", "later"), help="Use the optional windowed Elo/VRS blend")
     args = cli.parse_args()
     args.output.write_text(json.dumps(forecast(args), allow_nan=False), encoding="utf-8")

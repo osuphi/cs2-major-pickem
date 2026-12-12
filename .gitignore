@@ -3,5 +3,7 @@
 !/*.py
 !/*.cpp
 !/README.md
+!/GUIDE.md
+!/RESULTS.md
 !/requirements.txt
 !/LICENSE

@@ -17,15 +17,13 @@ from pathlib import Path
 import numpy as np
 
 from swiss_rules import round_pairings
+from swiss_sampling import PICKS, RECORDS, simulate, tilt
 
 
-def _forecast(data, draws, seed, samples_only):
+def model_inputs(data, *, expand=True):
     teams = data["seeds"]
     if len(teams) != 16 or not all(isinstance(t, str) and t for t in teams) or len(set(teams)) != 16:
         raise ValueError("Supply 16 distinct team names in official seed order")
-    ids = range(len(teams))
-    index = {name: i for i, name in enumerate(teams)}
-    seed_index = dict(enumerate(ids))
     all_bo3 = data.get("all_bo3", False)
     if type(all_bo3) is not bool:
         raise ValueError("all_bo3 must be a boolean")
@@ -47,6 +45,34 @@ def _forecast(data, draws, seed, samples_only):
             raise ValueError(f"BO{fmt} probabilities must be complementary and in [0, 1]")
         probabilities[fmt] = matrices
 
+    if "opening" in data:
+        shifts = np.array(data["opening"], dtype=float)
+        if shifts.shape != (8,) or not np.all(np.isfinite(shifts)):
+            raise ValueError("Supply eight finite opening log-odds adjustments")
+        first = probabilities[3 if all_bo3 else 1].copy()
+        i = np.flatnonzero(shifts)
+        p = first[:, i, i + 8]
+        num = p * np.exp(np.clip(shifts[i], -30, 30))
+        win = num / ((1 - p) + num)
+        first[:, i, i + 8] = win
+        first[:, i + 8, i] = 1 - win
+        probabilities[0] = first
+    if expand and "form" in data:
+        from swiss_forecast import expand_form
+        form = dict(data["form"])
+        prior, probabilities = expand_form(prior, probabilities, **form, opening_bo=3 if all_bo3 else 1)
+    return prior / prior.sum(), probabilities
+
+
+def _forecast(data, draws, seed, samples_only):
+    weights, probabilities = model_inputs(data)
+    teams = data["seeds"]
+    models = data["models"]
+    ids = range(len(teams))
+    index = {name: i for i, name in enumerate(teams)}
+    seed_index = dict(enumerate(ids))
+    all_bo3 = data.get("all_bo3", False)
+
     cards = {}
     for name, card in data.get("cards", {}).items():
         slots = [card[key] for key in ("3-0", "advances", "0-3")]
@@ -58,6 +84,10 @@ def _forecast(data, draws, seed, samples_only):
         raise ValueError("Supply at least one card")
 
     known = data.get("completed", [])
+    if known and "record_target" in data:
+        raise ValueError("Record adjustment is pre-stage only. Use the original forecast for live scoring.")
+    if "record_target" in data and tuple(data.get("record_columns", RECORDS)) != RECORDS:
+        raise ValueError("Unexpected Swiss record column order")
     sizes = (8, 8, 8, 6, 3)
     if len(known) > 5:
         raise ValueError("A Swiss stage has five rounds")
@@ -65,12 +95,14 @@ def _forecast(data, draws, seed, samples_only):
         raise ValueError("Complete the first two rounds before exact enumeration")
     records = [(0, 0)] * 16
     history = [set() for _ in ids]
-    weights = prior / prior.sum()
     fixed = {}
     start = 0
 
     def pairings(k, rec, hist):
-        return round_pairings(ids, k, rec, hist, seed_index, all_bo3)
+        pairs = round_pairings(ids, k, rec, hist, seed_index, all_bo3)
+        if k == 0 and 0 in probabilities:
+            return [(i, j, 0) for i, j, _ in pairs]
+        return pairs
 
     def advance(rec, hist, pairs, winners):
         rec = rec.copy()
@@ -148,8 +180,15 @@ def _forecast(data, draws, seed, samples_only):
         if draws < 1:
             raise ValueError("draws must be positive")
         rng = np.random.default_rng(seed)
-        roles = np.empty((draws, 16), dtype=np.int8)
-        for sample, model in enumerate(rng.choice(len(models), draws, p=weights)):
+        selected = rng.choice(len(weights), draws, p=weights)
+        if not known and "record_target" in data:
+            results = simulate(selected, probabilities, rng, records=True)
+            roles = PICKS[tilt(results, data["record_target"])]
+        elif not known:
+            roles = simulate(selected, probabilities, rng)
+        else:
+            roles = np.empty((draws, 16), dtype=np.int8)
+        for sample, model in enumerate(selected if known else ()):
             rec, hist = records, history
             for k in range(start, 5):
                 pairs = pairings(k, rec, hist)
@@ -172,7 +211,8 @@ def _forecast(data, draws, seed, samples_only):
         hits = (roles[:, picks] == [1, 1, 2, 2, 2, 2, 2, 2, 3, 3]).sum(axis=1)
         distribution = np.bincount(hits, weights=mass, minlength=11)
         rankings[name] = {"pass_probability": float(distribution[5:].sum()), "hit_distribution": distribution.tolist()}
-    return {"outcome_count": len(mass), "posterior_weights": weights.tolist(),
+    posterior = weights.reshape(len(models), -1).sum(axis=1)
+    return {"outcome_count": len(mass), "posterior_weights": posterior.tolist(),
             "cards": dict(sorted(rankings.items(), key=lambda pair: -pair[1]["pass_probability"]))}
 
 

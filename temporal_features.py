@@ -1,6 +1,6 @@
 """Pregame features built from completed Counter-Strike series and maps."""
 
-import re
+import json
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import date
@@ -15,7 +15,8 @@ def team_key(value):
 
 
 def map_key(value):
-    return value.lower().strip().removeprefix("de_").replace(" ", "")
+    key = value.lower().strip().removeprefix("de_").replace(" ", "")
+    return "dust2" if key == "dustii" else key
 
 
 @dataclass(frozen=True)
@@ -28,6 +29,61 @@ class Series:
     best_of: int
     won: int
     maps: tuple[tuple[str, int], ...]
+    playoff_known: date | None = None
+    veto: tuple[tuple[str, str, str], ...] = ()
+    round_scores: tuple[tuple[int, int], ...] = ()
+    regulation: tuple[tuple[str, int, int, int, int], ...] = ()
+
+
+def read_series(path):
+    matches = []
+    seen = set()
+    with path.open(encoding="utf-8-sig") as source:
+        for line in source:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            first, second = (team_key(row[k]) for k in ("first", "second"))
+            maps = tuple((map_key(m), w) for m, w in row.get("maps", []))
+            veto = tuple((team_key(t), action, map_key(m)) for t, action, m in row.get("veto", []))
+            day = date.fromisoformat(row["date"])
+            playoff = row.get("playoff", False)
+            known = date.fromisoformat(row.get("verified", row["date"])) if playoff else None
+            key = "history:" + str(row["id"])
+            scores = tuple((a, b) for a, b in row.get("round_scores", []))
+            if scores:
+                wins = sum(w for _, w in maps)
+                target = row["best_of"] // 2 + 1
+                if (len(scores) != len(maps) or max(wins, len(maps) - wins) != target or
+                        (wins == target) != bool(row["won"]) or maps[-1][1] != row["won"] or
+                        any(type(a) is not int or type(b) is not int or min(a, b) < 0 or a == b or
+                            (a > b) != bool(w) for (a, b), (_, w) in zip(scores, maps))):
+                    raise ValueError(f"Round scores conflict with maps or winner for {row['id']}")
+            if (not first or not second or first == second or key in seen or
+                    row["best_of"] not in (1, 3, 5) or row["won"] not in (0, 1) or
+                    type(playoff) is not bool or (known and known < day) or
+                    any(w not in (0, 1) for _, w in maps) or
+                    len({m for _, _, m in veto}) != len(veto) or
+                    any(t not in (first, second) or a not in ("pick", "ban") or not m
+                        for t, a, m in veto)):
+                raise ValueError(f"Invalid historical series {row['id']}")
+            seen.add(key)
+            event = row.get("event", "")
+            if not isinstance(event, str):
+                raise ValueError("Event identifiers must be strings")
+            regulation = tuple((map_key(name), *values) for name, values in row.get("regulation", {}).items())
+            if regulation:
+                by_map = {name: score for (name, _), score in zip(maps, scores)}
+                if len(set(r[0] for r in regulation)) != len(regulation):
+                    raise ValueError("Duplicate regulation map")
+                for name, x, y, a, b in regulation:
+                    if (name not in by_map or any(type(n) != int or n < 0 for n in (x, y, a, b))
+                            or not 0 < a+b <= x+y or x+y != min(24, sum(by_map[name])) - 2
+                            or x > by_map[name][0] or y > by_map[name][1]):
+                        raise ValueError(f"Invalid non-pistol round summary for {key}")
+            matches.append(Series(key, day, event.strip(), first, second, row["best_of"], row["won"],
+                                  maps, known, veto, scores, regulation))
+    return sorted(matches, key=lambda s: (s.day, s.key))
 
 
 def chance(delta):

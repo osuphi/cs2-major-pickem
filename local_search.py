@@ -1,34 +1,57 @@
+"""Local search on hard five-hit counts, packed one simulation per bit."""
+
 from itertools import combinations
 
 import numpy as np
 
 
-def suggest_card(outcomes, initial_roles=None):
-    # Repeatedly swap roles, including the unselected role, using the five-hit objective.
-    hits = np.stack([np.zeros_like(outcomes), *(outcomes == role for role in (1, 2, 3))])
-    hits = hits.transpose(0, 2, 1).astype(np.int8)
-    rates = hits.mean(axis=2)
+def bitplanes(draws):
+    return [[int.from_bytes(np.packbits(draws[:, i] == role, bitorder="little").tobytes(), "little")
+             for i in range(16)] for role in (1, 2, 3)]
+
+
+def close_scores(hits):
+    """Return disjoint masks of simulations with exactly 3, 4, 5 and 6 hits."""
+    levels = [0] * 7
+    for mask in hits:
+        for k in range(6, 0, -1):
+            levels[k] |= levels[k - 1] & mask
+        levels[0] |= mask
+    return tuple(levels[k - 1] ^ levels[k] for k in (3, 4, 5, 6))
+
+
+def improve(planes, initial_roles=None):
+    slots = [[0] * 16, *planes]
     if initial_roles is None:
-        roles = np.zeros(outcomes.shape[1], dtype=np.int8)
+        roles = np.zeros(16, dtype=np.int8)
         for role, count in ((1, 2), (3, 2), (2, 6)):
-            available = np.flatnonzero(roles == 0)
-            selected = available[np.argsort(-rates[role, available], kind="stable")[:count]]
-            roles[selected] = role
+            available = [i for i in range(16) if not roles[i]]
+            available.sort(key=lambda i: -slots[role][i].bit_count())
+            roles[available[:count]] = role
     else:
         roles = initial_roles.copy()
-    score = hits[roles, np.arange(len(roles))].sum(axis=0)
     for _ in range(8):
-        best, choice = np.count_nonzero(score >= 5), None
-        for a, b in combinations(range(len(roles)), 2):
+        hits = [slots[r][i] for i, r in enumerate(roles)]
+        three, four, five, six = close_scores(hits)
+        best, choice = 0, None
+        for a, b in combinations(range(16), 2):
             x, y = roles[a], roles[b]
             if x == y:
                 continue
-            swapped = score - hits[x, a] - hits[y, b] + hits[x, b] + hits[y, a]
-            count = np.count_nonzero(swapped >= 5)
-            if count > best:
-                best, choice = count, (a, b, swapped)
+            # Each team can only hit one role. One new and one old hit cancel.
+            u, v = slots[y][a], slots[x][b]
+            old, new = hits[a] | hits[b], u | v
+            gained = (four & new & ~old) | (three & u & v)
+            lost = (five & old & ~new) | (six & hits[a] & hits[b])
+            delta = gained.bit_count() - lost.bit_count()
+            if delta > best:
+                best, choice = delta, (a, b)
         if choice is None:
             break
-        a, b, score = choice
+        a, b = choice
         roles[a], roles[b] = roles[b], roles[a]
     return roles
+
+
+def suggest_card(outcomes, initial_roles=None):
+    return improve(bitplanes(outcomes), initial_roles)

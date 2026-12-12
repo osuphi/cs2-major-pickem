@@ -1,45 +1,67 @@
 # CS2 Major Pick’Em Core
 
-预测 16 队、五轮瑞士制 Major 阶段中一张十格作业至少命中五格的概率。3–0、普通晋级和 0–3 分别选 2、6、2 支队，普通晋级只计 3–1 或 3–2。支持全程 BO3，以及普通场 BO1、晋级和淘汰场 BO3 的赛制。
+用赛前对阵胜率模拟 16 队瑞士轮，按命中至少五格的概率选卡。支持混合 BO1 / BO3、全程 BO3，以及单独的八队淘汰赛。
 
-## 赛前训练
+**[使用手册](GUIDE.md) · [回测结果与局限](RESULTS.md) · [许可证](LICENSE)**
 
-使用 Python 3.10 或更高版本。已有各队对阵胜率时，选卡和算分只需要 NumPy。自行训练使用完整依赖。
+瑞士轮有三个互斥的栏位。全胜选 2 队，普通晋级选 6 队，全败选 2 队。普通晋级只计 3–1 和 3–2。把实际 3–0 的队伍填在普通晋级栏，这一格不得分。
+
+| 要做什么 | 程序 | 说明 |
+|---|---|---|
+| 用历史比赛估计每对队伍的胜率 | [train.py](train.py) | [时间切分和输入格式](GUIDE.md#赛前训练) |
+| 已有对阵胜率，直接选卡 | [optimize.py](optimize.py) | [单模型](GUIDE.md#赛前选卡) · [多模型联合选择](GUIDE.md#多模型共同选择整张作业) |
+| 比较固定卡，检查首选是否稳定 | [card_stability.py](card_stability.py) | [查看独立复核结果](GUIDE.md#复核首选卡) |
+| 锁卡前保存预测，赛后原样评分 | [prospective.py](prospective.py) | [归档与核验](GUIDE.md#保五敏感度与赛前留档) |
+| 赛中更新过关概率，赛后复盘 | [exact_swiss.py](exact_swiss.py) · [swiss_replay.py](swiss_replay.py) | [瑞士轮算分](GUIDE.md#赛中算分) |
+| 预测八队淘汰赛 | [playoffs.py](playoffs.py) | [淘汰赛目标和输入](GUIDE.md#八队淘汰赛) |
+
+## 快速试用
+
+使用 Python 3.10 或更高版本。在项目根目录执行下面的命令。只运行这个例子需要 NumPy。
+
+```sh
+python -m pip install "numpy>=2,<3"
+```
+
+将下面的 Python 代码保存为 `example.py`，运行 `python example.py`。示例用 16 个虚构队名和按种子差构造的胜率，直接打印第一张卡和它在另一批模拟里的通过率。
+
+```python
+from optimize import search
+
+teams = list("ABCDEFGHIJKLMNOP")
+matrix = [[0.5 + (j - i) / 40 for j in range(16)] for i in range(16)]
+forecast = {
+    "seeds": teams,
+    "all_bo3": True,
+    "models": [{"weight": 1, "bo3": matrix}],
+}
+best = search(forecast, None, count=2000, seed=42, top=1)["finalists"][0]
+print(best["card"])
+print(f'{best["held_out_pass_rate"]:.1%}')
+```
+
+替换成实际输入时，每个矩阵的行和列都按官方种子顺序排列。第 i 行第 j 列是 i 队取胜的概率，反向两格之和须为 1。混合赛制还需要 `bo1` 矩阵。
+
+## 用自己的数据
+
+训练、模型对照和完整测试需要安装其余依赖。仓库不附带比赛数据库、选手统计、第三方图片或个人作业。
 
 ```sh
 python -m pip install -r requirements.txt
-python train.py --history matches.jsonl --stage stage.json --lineups ranks.json --output forecast.json
+python -m unittest discover -p "test_*.py"
 ```
 
-- `matches.jsonl` 每行一场已结束的系列赛。必填字段为 `id`（唯一标识）、`date`（YYYY-MM-DD）、`first` 和 `second`（统一的队名）、`best_of`（1、3 或 5）、`won`（第一队赢填 1，输填 0）。可选的 `maps` 形如 `[["ancient",1],["mirage",0]]`，方向同样以第一队为准。每场比赛只提供一次。
-- `stage.json` 必填 `date` 和 `seeds`，种子按官方顺序列出 16 队。用 `all_bo3: true` 指定全程 BO3。可用 `map_pool` 指定赛季地图池。可选的 `rosters` 是包含 `team`、`published`、`players` 的记录列表，只接受开赛日前公布的五人名单。
-- 可省略 `--lineups`。如提供，排名文件是按发布日期递增的快照数组，每条含 `published`、`as_of` 和 `teams`。每支队的格式为 `[队名, 名次, 积分, 五名选手的名称列表]`。数据不足时阵容模型退回基础组合。
-- 可用 `--confirmed earlier.jsonl` 传入已经结束的上一阶段比赛，格式同历史文件，供当前阶段状态更新。模型按日期切分训练、调参和校准窗口，需在开赛前 60 天以前、前 60 至 30 天、前 30 天至前两天都提供足够历史。可用 `--train-from YYYY-MM-DD` 限定训练起点。
-
-基础组合使用 Elo、逻辑回归、XGBoost 和 MLP。另两组预测分别加入排名积分，以及根据阵容变动校准的神经网络组合。默认按 50% 排名组合、25% 基础组合、25% 自适应组合生成整届赛事。实验对照可以用 `--window-elo later` 或 `opening` 单独输出窗口 Elo 与排名模型的混合预测。
-
-## 赛前选卡
+已有三份同一阶段的预测时，可直接联合选卡。三份文件要使用相同的日期、种子顺序和赛制。
 
 ```sh
-python optimize.py forecast.json --top 5 --seed 42
-g++ -O3 -std=c++20 shortlist.cpp -o shortlist
-python optimize.py forecast.json --search-exe ./shortlist --draws 40000 --top 5
+python optimize.py standard.json --joint-model elite.json --joint-model player.json --criterion regret --draws 100000 --seed 42 --top 1
 ```
 
-第一条使用多起点局部搜索。后两条编译并启用全组合搜索，Windows 把可执行文件名写成 `shortlist.exe`。在 16,384 次独立瑞士轮模拟上遍历全部 **10,090,080** 种合法作业，保留 2,048 份候选，再用独立样本复选。输出按复选分数排序，每张卡另附留出样本的过五概率。遍历所有填法保证覆盖搜索空间，模拟误差仍会影响候选排序。
+读取 `finalists[0].card` 得到首选，`held_out_by_model` 给出各模型对这张卡的独立模拟估计。模型共享部分输入和训练数据，模拟比例只在这些假设下成立。
 
-## 赛中算分
+## 目前的结论
 
-在本地 `forecast.json` 中添加 `cards` 和 `completed`。前者是“作业名 → 十格”的对象，十格对象包含 `3-0`、`advances` 和 `0-3` 三个队名数组。后者按轮列出已完赛的 `[胜方,负方]`，当前轮可以只填一部分。可以一次计算多份作业。
-
-```sh
-python exact_swiss.py forecast.json --draws 50000 --seed 42
-python exact_swiss.py forecast.json
-```
-
-第一条适用于开赛前和任意轮次。第二条适用于至少打完两轮时，逐一计算所有剩余赛果的概率。两轮刚结束时还有 17 场，共 131,072 种走向。工具按战绩、对手成绩、种子和交手历史重算配对，并根据已知赛果更新模型权重。输出含每张作业的过五概率和命中 0 到 10 格的分布。
-
-自带胜率时，输入包含 `seeds`、`all_bo3` 和 `models`。每个模型需要正数 `weight` 和按种子顺序排列的 16×16 `bo3` 矩阵；混合赛制还需要 `bo1`。第 i 行第 j 列表示 i 战胜 j 的概率，反向两格之和须为 1。传入赛前矩阵可避免对已完赛结果重复计权。所有比赛、名单、模型输出和参赛者作业由调用者在本地提供。
+六届 Major 的 16 个阶段中，研究用三模型联合选卡在主回放通过 8 关。加入赛前公开作业曾多过 1 关，增益集中在同一届。当前保留原方案，公开作业、额外排名修正和稳定性复核均需明确启用。[查看逐项对照、样本限制和后续验证条件](RESULTS.md)
 
 ## 许可证与来源
 
