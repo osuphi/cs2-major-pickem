@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cs2-major-pickem"
+version = "0.1.0"
+description = "CS2 Major Swiss forecasts, five-hit Pick’Em optimization and playoff predictions"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["numpy>=2,<3"]
+
+[project.optional-dependencies]
+full = [
+    "scipy>=1.14,<2",
+    "scikit-learn>=1.6,<2",
+    "xgboost>=2.1,<4",
+    "threadpoolctl>=3,<4",
+]
+
+[project.scripts]
+pickem = "pickem.cli:main"
+
+[project.urls]
+Repository = "https://github.com/osuphi/cs2-major-pickem"
+
+[tool.setuptools.packages.find]
+where = ["src", "experiments"]
+include = ["pickem", "pickem.*", "pickem_experiments"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"pickem.optimization" = ["shortlist.cpp"]

@@ -1,11 +1,19 @@
+# Publish only source, tests, documentation and package metadata.
 *
 !/.gitignore
-!/*.py
-!/*.cpp
 !/README.md
-!/GUIDE.md
-!/RESULTS.md
-!/REVIEW.md
-!/CEILING.md
-!/requirements.txt
+!/pyproject.toml
 !/LICENSE
+!/docs/
+!/docs/*.md
+!/src/
+!/src/pickem/
+!/src/pickem/**/
+!/src/pickem/**/*.py
+!/src/pickem/optimization/shortlist.cpp
+!/experiments/
+!/experiments/pickem_experiments/
+!/experiments/pickem_experiments/*.py
+!/tests/
+!/tests/*.py
+__pycache__/
